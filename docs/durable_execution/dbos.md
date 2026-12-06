@@ -112,6 +112,50 @@ _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())
 
 Because the same agent works inside and outside a DBOS workflow, [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability] composes with all other [capabilities](../capabilities/overview.md) without each needing a DBOS-specific wrapper variant.
 
+### Stopping a run from outside the workflow
+
+To stop one agent run while the DBOS workflow continues, record a message for the workflow ID and a topic containing the agent run ID. Pass a distinct, replay-stable `run_id=` to each agent run in the workflow so the sender and the agent agree on the address.
+
+Attach this capability alongside [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability]. Its hook reads the stop after earlier tool returns have entered message history and before the next model request starts.
+
+```python {test="skip"}
+import asyncio
+
+from dbos import DBOS, DBOSClient
+
+from pydantic_ai import RunContext
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.models import ModelRequestContext
+
+
+class StopControl(AbstractCapability[None]):
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if DBOS.workflow_id is None or ctx.run_id is None:
+            return request_context
+
+        message = await DBOS.recv_async(f'stop-{ctx.run_id}', timeout_seconds=0)
+        if message == {'action': 'stop', 'run_id': ctx.run_id}:
+            ctx.cancel()
+            await asyncio.sleep(0)
+            raise asyncio.CancelledError
+        return request_context
+
+
+async def request_stop(client: DBOSClient, workflow_id: str, run_id: str) -> None:
+    await client.send_async(
+        workflow_id,
+        {'action': 'stop', 'run_id': run_id},
+        topic=f'stop-{run_id}',
+        idempotency_key=f'external-stop-{run_id}',
+    )
+```
+
+The checkpoint lets a pending cancellation reach the hook before it returns. Raising after the checkpoint also prevents dispatch when the cancellation targets the task driving the run. Catch [`RunCancelled`][pydantic_ai.exceptions.RunCancelled] in the workflow to read the completed history with `exc.all_messages()` and continue.
+
+DBOS records each receive, including a miss, and its companion sleep. A stop during a running operation takes effect at the next check. This hook only checks before model requests, so a stop written during the final request can arrive after the last check. Keep the previous workflow version available for in-flight runs when adding these operations. The DBOS operation for cancelling the whole workflow remains available.
+
 For more information on how to use DBOS in Python applications, see their [Python SDK guide](https://docs.dbos.dev/python/programming-guide).
 
 ### Wrapper-agent path (deprecated)

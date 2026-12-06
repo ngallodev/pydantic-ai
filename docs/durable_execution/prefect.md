@@ -308,9 +308,23 @@ A tool call's task and a capability's [`durable_operation`][pydantic_ai.capabili
 
 Because the model stream is consumed inside the task, cancelling it from the flow side (e.g. with [`AgentStream.cancel()`][pydantic_ai.result.AgentStream.cancel]) is not available across the durable boundary.
 
-[`CancellationToken`][pydantic_ai.CancellationToken] and [`RunContext.cancel()`][pydantic_ai.tools.RunContext.cancel] are same-process cancellation handles and cannot cross the Prefect durable boundary; cancel the Prefect flow instead.
+[`CancellationToken`][pydantic_ai.CancellationToken] is a same-process handle. In a durable flow, call [`RunContext.cancel()`][pydantic_ai.tools.RunContext.cancel] from flow code. Calls inside recorded tasks are rejected because a cache hit would skip the cancellation.
 
 [`Agent.run_stream_sync()`][pydantic_ai.agent.Agent.run_stream_sync] is not for flow code: it requires no running event loop and wraps `run_stream()`. Under [`PrefectDurability`][pydantic_ai.durable_exec.prefect.PrefectDurability], use the buffered async streaming APIs above or [`Agent.run()`][pydantic_ai.agent.Agent.run] with an event stream handler. Outside a flow, an agent with `PrefectDurability` behaves like a normal agent, so `run_stream_sync()` works as usual. (Wrapper `PrefectAgent` forbids `run_stream` inside flows — use `run` + event stream handler there.)
+
+### Stopping a run from outside the flow
+
+To request a stop while the Prefect flow continues, write a flow-run input and read it from a persisted Prefect task at the desired boundary. Use a distinct, retry-stable agent `run_id=` and an input key derived from it. For a run ID containing only lowercase letters, digits, and dashes, `stop-{run_id}` is a valid key. Otherwise encode the ID into that alphabet consistently in both the sender and the reader. Use an explicitly managed Prefect client when writing the input outside a flow.
+
+A reader configured with `@task(persist_result=True, cache_policy=INPUTS + RUN_ID + TASK_SOURCE)` can use the flow run ID, agent run ID, and a stable boundary identifier as inputs. Give each observation its own boundary identity, even when two checks share the same agent step number. The first attempt records a hit or a miss. A retry reuses that observation when its cached result is available, even if the original input has changed.
+
+After a hit, call `ctx.cancel()` from the flow-side hook, await `asyncio.sleep(0)`, and raise `asyncio.CancelledError` if the hook reaches the next statement. Catch [`RunCancelled`][pydantic_ai.exceptions.RunCancelled] around the agent run in the flow to access its completed history and continue. Choose the hook based on what should complete first:
+
+- Use `before_model_request` to check after earlier tool returns have entered history and before the next model request.
+- Use `before_node_run` on the node that handles the model response and its tools to check after the model response is recorded and before any tool batch starts.
+- Use `after_node_run` with an `End` result to check after the final response and before the run returns success.
+
+Keep the previous definition available for in-flight flows when introducing the new task. Prefect also provides separate cancellation of the whole flow.
 
 ### Run Timeouts
 
